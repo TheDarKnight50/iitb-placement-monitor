@@ -12,6 +12,8 @@ known_blogs.json
 tests.json
 forms.json
 .daily_closing_state
+.daily_jaf_download_state
+jaf_numbers.json
 monitor.log
 chrome_data/
 __pycache__/

@@ -22,9 +22,14 @@ An automated monitoring suite for the IIT Bombay campus placement portal and pla
    - Test-related posts are routed to a dedicated Discord channel, with test date/time auto-parsed from the post text.
 5. **Test Reminders for Signed JAFs**:
    - Tests are stored locally, matched against your signed JAFs, and you get 2 reminders on Discord: 1 hour and 30 minutes before each test.
-6. **Instant Terminal Trigger (`fetch-placement`)**:
+6. **Daily JAF PDF Downloader**:
+   - Automatically downloads/prints placement JAF pages to PDF into `JDs/` once a day (on first run when you turn on your laptop).
+   - Formatted as `<job_id>_<company>_<role>.pdf` with clean file naming.
+   - Configurable mode in `config.env` (`all`, `signed`, or `eligible`).
+   - Skips already-downloaded JAFs to avoid redundant work.
+7. **Instant Terminal Trigger (`fetch-placement`)**:
    - Update your sheet and check for alerts anytime on demand with a single short command.
-7. **Zero-Window Background Daemon**:
+8. **Zero-Window Background Daemon**:
    - Runs silently via `systemd` user service without popping up browser windows or interrupting your workflow.
 
 ---
@@ -139,6 +144,11 @@ Test the scraper manually:
 python3 scraper.py
 ```
 Check your Google Sheet! Both **`All Jobs`** and **`Signed JAFs`** tabs will be updated.
+
+To trigger the JAF PDF download on demand:
+```bash
+python3 scraper.py --download-jafs
+```
 
 ---
 

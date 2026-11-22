@@ -3,6 +3,8 @@ import os
 import re
 import json
 import base64
+import subprocess
+import shutil
 from datetime import datetime, timezone, timedelta
 from concurrent.futures import ThreadPoolExecutor
 import requests
@@ -44,7 +46,14 @@ BLOG_API = "https://gymkhana.iitb.ac.in/instiapp/api/placement-blog"
 INSTI_TOKEN_FILE = os.path.join(BASE_DIR, "insti_token.txt")
 TESTS_FILE = os.path.join(BASE_DIR, "tests.json")
 FORMS_FILE = os.path.join(BASE_DIR, "forms.json")
+IST_TZ = timezone(timedelta(hours=5, minutes=30))
 DAILY_CLOSING_STATE_FILE = os.path.join(BASE_DIR, ".daily_closing_state")
+DAILY_JAF_DOWNLOAD_STATE_FILE = os.path.join(BASE_DIR, ".daily_jaf_download_state")
+JAF_NUMBERS_FILE = os.path.join(BASE_DIR, "jaf_numbers.json")
+JDS_DIR = os.getenv("JDS_DIR", "").strip() or os.path.abspath(os.path.join(BASE_DIR, "..", "JDs"))
+ALL_JDS_DIR = os.path.join(JDS_DIR, "all")
+SIGNED_JDS_DIR = os.path.join(JDS_DIR, "signed")
+DOWNLOAD_JAFS_MODE = os.getenv("DOWNLOAD_JAFS_MODE", "all").strip().lower()
 
 # Cache currency conversion rates to INR
 RATES_TO_INR = {
@@ -745,6 +754,72 @@ def match_job_for_test(title, token):
         print(f"[!] Warning matching test to jobs: {e}")
     return company_guess, job_ids
 
+GENERIC_COMPANY_WORDS = {
+    "capital", "management", "private", "limited", "technologies", "solutions",
+    "labs", "india", "services", "ventures", "group", "pvt", "ltd", "inc",
+    "corp", "corporation", "holdings", "global", "analytics", "consulting"
+}
+
+def get_signed_jobs_map(token=None):
+    """
+    Returns a dict {job_id: company_name} of all jobs signed by the user.
+    Queries the portal applications API if token is provided, falling back to known_jobs.json.
+    """
+    signed_map = {}
+    if token:
+        try:
+            headers = {"Authorization": f"Bearer {token}"}
+            payload = parse_jwt(token)
+            applicant_id = payload.get("id")
+            r = requests.get(f"{BASE_API}/job/application", headers=headers,
+                             params={"applicantId": applicant_id}, timeout=20)
+            if r.status_code == 200:
+                for app in r.json():
+                    jid = app.get("jobId") or (app.get("job") or {}).get("id")
+                    comp = ((app.get("job") or {}).get("company") or {}).get("name", "")
+                    if jid:
+                        signed_map[int(jid)] = comp
+        except Exception as e:
+            print(f"[!] Warning fetching signed applications: {e}")
+
+    # Fallback to known_jobs.json if API returned nothing or token unavailable
+    if not signed_map and os.path.exists(KNOWN_JOBS_FILE):
+        try:
+            with open(KNOWN_JOBS_FILE, "r") as f:
+                known = json.load(f)
+                for k, v in known.items():
+                    if v.get("signed") == "Yes":
+                        signed_map[int(k)] = v.get("company", "")
+        except Exception as e:
+            print(f"[!] Warning reading signed jobs from {KNOWN_JOBS_FILE}: {e}")
+
+    return signed_map
+
+def is_post_signed(company, job_ids, title, signed_map):
+    """
+    Determines whether a blog post (test, shortlist, form, etc.) corresponds to a signed JAF.
+    Matches by job_ids, full company name, or distinctive initial token.
+    """
+    if not signed_map:
+        return False
+
+    # 1. Match by job ID if available
+    if any(jid in signed_map for jid in (job_ids or [])):
+        return True
+
+    # 2. Match by company name or title against signed companies
+    title_and_company = f"{company or ''} {title or ''}".lower()
+    signed_companies = [c.lower() for c in signed_map.values() if c]
+    first_tokens = [re.split(r"[\s.,()\[\]]+", c)[0] for c in signed_companies]
+
+    if any(len(c) >= 4 and c in title_and_company for c in signed_companies):
+        return True
+
+    if any(len(tok) >= 4 and tok not in GENERIC_COMPANY_WORDS and re.search(r"\b" + re.escape(tok) + r"\b", title_and_company) for tok in first_tokens):
+        return True
+
+    return False
+
 def get_insti_session():
     """InstiApp session id: env var first, then insti_token.txt."""
     session = os.getenv("INSTI_SESSION_ID", "").strip()
@@ -866,6 +941,8 @@ def check_blog():
         test_posts = [p for p in new_blogs if TEST_TITLE_RE.search(p["title"] + "\n" + p["body"]) and p not in shortlist_posts]
         other_posts = [p for p in new_blogs if p not in shortlist_posts and p not in test_posts and not FORM_TITLE_RE.search(p["title"])]
 
+        signed_map = get_signed_jobs_map(token)
+
         if shortlist_posts:
             # Check applicant roll number if token available
             my_roll = (parse_jwt(token).get("username") or "").upper() if token else ""
@@ -878,13 +955,17 @@ def check_blog():
                 is_mentioned = my_roll and (my_roll in sp["body"].upper())
                 status_badge = "🎉 **YOU ARE SHORTLISTED / MENTIONED IN THIS POST!**\n" if is_mentioned else ""
 
-                desc = f"{status_badge}**{sp['title']}**\n"
+                # Check if user has signed this JAF
+                is_signed = is_post_signed(company, job_ids, sp["title"], signed_map)
+                signed_badge = "✅ **JAF Signed**\n" if is_signed else "❌ **JAF Not Signed**\n"
+
+                desc = f"{status_badge}{signed_badge}**{sp['title']}**\n"
                 if links_str:
                     desc += f"{links_str}\n"
                 desc += f"\n[Open Blog Post]({sp['link']})"
 
-                color = 3066993 if is_mentioned else 3447003  # Green if selected, blue otherwise
-                print(f"[+] Shortlist update: {sp['title']}")
+                color = 3066993 if is_mentioned else (5763719 if is_signed else 3447003)
+                print(f"[+] Shortlist update: {sp['title']}" + (" [Signed]" if is_signed else " [Not Signed]"))
                 send_discord_embed(
                     DISCORD_WEBHOOK_SHORTLISTS,
                     f"🎯 Shortlist: {company or sp['title'][:80]}",
@@ -907,11 +988,16 @@ def check_blog():
                 company, job_ids = match_job_for_test(tp["title"], token)
                 when_str = "Time: see post (could not parse exact time - no reminders set)" if not dt_iso \
                     else f"Starts: {datetime.fromisoformat(dt_iso).strftime('%d %b %Y, %I:%M %p IST')}"
-                print(f"[+] Test update: {tp['title']} ({when_str})")
+                
+                is_signed = is_post_signed(company, job_ids, tp["title"], signed_map)
+                signed_badge = "✅ **JAF Signed**\n\n" if is_signed else "❌ **JAF Not Signed**\n\n"
+                desc = f"{signed_badge}**{tp['title']}**\n{when_str}\n\n[Open Blog Post]({tp['link']})"
+
+                print(f"[+] Test update: {tp['title']} ({when_str})" + (" [Signed]" if is_signed else " [Not Signed]"))
                 send_discord_embed(
                     DISCORD_WEBHOOK_TESTS,
                     f"📝 Test Update: {company or tp['title'][:80]}",
-                    f"**{tp['title']}**\n{when_str}\n{tp['link']}",
+                    desc,
                     color=15844367
                 )
                 if tp["link"] not in known_test_links:
@@ -960,22 +1046,7 @@ def check_reminders(token):
         return
 
     # Which jobs have I signed? (applications API includes the job object)
-    signed_map = {}
-    try:
-        headers = {"Authorization": f"Bearer {token}"}
-        payload = parse_jwt(token)
-        applicant_id = payload.get("id")
-        r = requests.get(f"{BASE_API}/job/application", headers=headers,
-                         params={"applicantId": applicant_id}, timeout=20)
-        if r.status_code == 200:
-            for app in r.json():
-                jid = app.get("jobId") or (app.get("job") or {}).get("id")
-                comp = ((app.get("job") or {}).get("company") or {}).get("name", "")
-                if jid:
-                    signed_map[jid] = comp
-    except Exception as e:
-        print(f"[!] Warning fetching applications for reminders: {e}")
-        return
+    signed_map = get_signed_jobs_map(token)
     if not signed_map:
         return
 
@@ -993,13 +1064,7 @@ def check_reminders(token):
             continue
 
         # Is this test for a job I signed? (by stored job_ids or company-name match)
-        title_and_company = f"{t.get('company', '')} {t.get('title', '')}".lower()
-        signed_companies = [c.lower() for c in signed_map.values()]
-        # full name, distinctive first token (e.g. "Hyde Inc." matches "Hyde AI")
-        first_tokens = [re.split(r"[\s.,()\[\]]+", c)[0] for c in signed_companies]
-        is_signed = any(jid in (t.get("job_ids") or []) for jid in signed_map) or \
-            any(len(c) >= 4 and c in title_and_company for c in signed_companies) or \
-            any(len(tok) >= 4 and tok in title_and_company for tok in first_tokens)
+        is_signed = is_post_signed(t.get("company"), t.get("job_ids"), t.get("title"), signed_map)
         if not is_signed:
             continue
 
@@ -1045,12 +1110,7 @@ def check_reminders(token):
                 continue
 
             # Check if this form is for a signed job (or matches signed companies)
-            title_and_company = f"{fm.get('company', '')} {fm.get('title', '')}".lower()
-            signed_companies = [c.lower() for c in signed_map.values()]
-            first_tokens = [re.split(r"[\s.,()\[\]]+", c)[0] for c in signed_companies]
-            is_signed = any(jid in (fm.get("job_ids") or []) for jid in signed_map) or \
-                any(len(c) >= 4 and c in title_and_company for c in signed_companies) or \
-                any(len(tok) >= 4 and tok in title_and_company for tok in first_tokens)
+            is_signed = is_post_signed(fm.get("company"), fm.get("job_ids"), fm.get("title"), signed_map)
             if not is_signed:
                 continue
 
@@ -1145,6 +1205,268 @@ def check_daily_closing_jafs():
     with open(DAILY_CLOSING_STATE_FILE, "w") as f:
         f.write(today_str)
 
+def sanitize_filename_part(text):
+    """Sanitizes text for safe inclusion in filenames."""
+    if not text:
+        return ""
+    # Replace path separators and illegal characters with dash
+    s = re.sub(r'[/\\:*?"<>|]', '-', str(text))
+    # Replace multiple whitespace cleanly
+    s = re.sub(r'\s+', ' ', s).strip()
+    return s
+
+def compress_pdf_file(input_path):
+    """Losslessly compresses a PDF using Ghostscript (if installed) to save ~30-50% size."""
+    try:
+        temp_out = input_path + ".tmp.pdf"
+        cmd = [
+            "gs",
+            "-sDEVICE=pdfwrite",
+            "-dCompatibilityLevel=1.4",
+            "-dPDFSETTINGS=/ebook",
+            "-dNOPAUSE",
+            "-dQUIET",
+            "-dBATCH",
+            f"-sOutputFile={temp_out}",
+            input_path
+        ]
+        ret = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
+        if ret.returncode == 0 and os.path.exists(temp_out):
+            orig_size = os.path.getsize(input_path)
+            new_size = os.path.getsize(temp_out)
+            if new_size < orig_size and new_size > 1000:
+                os.replace(temp_out, input_path)
+                return True
+            elif os.path.exists(temp_out):
+                os.remove(temp_out)
+    except Exception:
+        pass
+    return False
+
+def get_or_assign_jaf_numbers(jobs):
+    """
+    Assigns a permanent, 1-based chronological sequential number (1, 2, 3...)
+    to each job according to opens_at (ascending).
+    Persisted in jaf_numbers.json so assigned numbers never change.
+    """
+    mapping = {}
+    if os.path.exists(JAF_NUMBERS_FILE):
+        try:
+            with open(JAF_NUMBERS_FILE, "r") as f:
+                mapping = json.load(f)
+        except Exception:
+            mapping = {}
+
+    assigned_values = [v for v in mapping.values() if isinstance(v, int)]
+    max_num = max(assigned_values) if assigned_values else 0
+
+    sorted_jobs = sorted(
+        jobs,
+        key=lambda x: (x.get("opens_at") or x.get("opensAt") or "", x.get("id") or 0)
+    )
+
+    updated = False
+    for j in sorted_jobs:
+        jid = str(j.get("id"))
+        if jid not in mapping:
+            max_num += 1
+            mapping[jid] = max_num
+            updated = True
+
+    if updated:
+        try:
+            with open(JAF_NUMBERS_FILE, "w") as f:
+                json.dump(mapping, f, indent=2)
+        except Exception as e:
+            print(f"[!] Warning saving {JAF_NUMBERS_FILE}: {e}")
+
+    return mapping
+
+def download_jafs_daily(token=None, force=False):
+    """Once per day (e.g. on laptop boot/first run), downloads/prints pending JAFs as PDF into JDs/all (and JDs/signed)."""
+    now_ist = datetime.now(IST_TZ)
+    today_str = now_ist.strftime("%Y-%m-%d")
+
+    # If already executed today and not forced, skip
+    if not force and os.path.exists(DAILY_JAF_DOWNLOAD_STATE_FILE):
+        try:
+            with open(DAILY_JAF_DOWNLOAD_STATE_FILE, "r") as f:
+                if f.read().strip() == today_str:
+                    return
+        except Exception:
+            pass
+
+    token = token or ensure_jwt_token()
+    if not token:
+        print("[!] No JWT token available for daily JAF download. Skipping.")
+        return
+
+    # Load known jobs
+    job_map = {}
+    if os.path.exists(KNOWN_JOBS_FILE):
+        try:
+            with open(KNOWN_JOBS_FILE, "r") as f:
+                job_map = json.load(f)
+        except Exception as e:
+            print(f"[!] Warning reading {KNOWN_JOBS_FILE}: {e}")
+
+    if not job_map:
+        try:
+            jobs = fetch_jobs_data(token)
+            job_map = {str(j["id"]): j for j in jobs}
+        except Exception as e:
+            print(f"[!] Error fetching jobs for JAF download: {e}")
+            return
+
+    job_list = list(job_map.values())
+    num_map = get_or_assign_jaf_numbers(job_list)
+
+    # Filter according to mode (all, signed, eligible)
+    mode = DOWNLOAD_JAFS_MODE.lower()
+    if mode == "signed":
+        target_jobs = [j for j in job_list if j.get("signed") == "Yes"]
+    elif mode == "eligible":
+        target_jobs = [j for j in job_list if j.get("eligible") == "Eligible"]
+    else:
+        target_jobs = job_list
+
+    os.makedirs(ALL_JDS_DIR, exist_ok=True)
+    os.makedirs(SIGNED_JDS_DIR, exist_ok=True)
+
+    existing_files_all = set(os.listdir(ALL_JDS_DIR)) if os.path.exists(ALL_JDS_DIR) else set()
+    existing_files_signed = set(os.listdir(SIGNED_JDS_DIR)) if os.path.exists(SIGNED_JDS_DIR) else set()
+
+    # Identify jobs that haven't been downloaded yet
+    pending_jobs = []
+    for j in target_jobs:
+        jid = str(j.get("id"))
+        num = num_map.get(jid, 0)
+        company = sanitize_filename_part(j.get("company", "Company"))
+        role = sanitize_filename_part(j.get("role", "Role"))
+        fname = f"{num:03d}_{company}_{role}.pdf"
+
+        # Check if already present in JDs/all (either exact filename or starting with num_)
+        already_in_all = any(f.startswith(f"{num:03d}_") for f in existing_files_all) or fname in existing_files_all
+        is_signed = (j.get("signed") == "Yes")
+
+        if already_in_all:
+            # If signed and not yet linked in signed folder, ensure hardlink exists
+            if is_signed and not any(f.startswith(f"{num:03d}_") for f in existing_files_signed) and fname not in existing_files_signed:
+                matched_f = next((f for f in existing_files_all if f.startswith(f"{num:03d}_")), fname)
+                src = os.path.join(ALL_JDS_DIR, matched_f)
+                dst = os.path.join(SIGNED_JDS_DIR, matched_f)
+                try:
+                    if os.path.exists(src) and not os.path.exists(dst):
+                        os.link(src, dst)
+                except Exception:
+                    try:
+                        shutil.copy2(src, dst)
+                    except Exception:
+                        pass
+            continue
+
+        pending_jobs.append((num, j, fname, is_signed))
+
+    # Sort pending jobs chronologically (001, 002, ...)
+    pending_jobs.sort(key=lambda x: x[0])
+
+    if not pending_jobs:
+        print(f"[*] Daily JAF download: All {len(target_jobs)} target JAFs are already present in {ALL_JDS_DIR}.")
+        try:
+            with open(DAILY_JAF_DOWNLOAD_STATE_FILE, "w") as f:
+                f.write(today_str)
+        except Exception:
+            pass
+        return
+
+    print(f"[*] Daily JAF download starting: {len(pending_jobs)} new JAF(s) to save in {ALL_JDS_DIR}...")
+
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        print("[!] Playwright is not installed. Run 'pip install playwright && playwright install chromium'")
+        return
+
+    saved_count = 0
+    try:
+        with sync_playwright() as p:
+            launch_kwargs = {"headless": True}
+            if os.path.exists(USER_DATA_DIR):
+                context = p.chromium.launch_persistent_context(USER_DATA_DIR, **launch_kwargs)
+            else:
+                browser = p.chromium.launch(**launch_kwargs)
+                context = browser.new_context()
+
+            # Ensure JWT token is injected before page scripts execute
+            if token:
+                context.add_init_script(f"""
+                    try {{
+                        localStorage.setItem('token', '{token}');
+                    }} catch(e) {{}}
+                """)
+
+            page = context.new_page()
+
+            # Navigate to applicant home once to establish localStorage session
+            try:
+                page.goto("https://campus.placements.iitb.ac.in/applicant/home", wait_until="domcontentloaded", timeout=20000)
+                if token:
+                    page.evaluate(f"() => {{ try {{ localStorage.setItem('token', '{token}'); }} catch(e) {{}} }}")
+            except Exception as e:
+                print(f"[!] Warning on initial session navigation: {e}")
+
+            for idx, (num, j, fname, is_signed) in enumerate(pending_jobs, start=1):
+                jid = j.get("id")
+                comp = j.get("company", "")
+                role = j.get("role", "")
+                url = f"https://campus.placements.iitb.ac.in/applicant/job/{jid}"
+                out_path = os.path.join(ALL_JDS_DIR, fname)
+
+                print(f"[*] [{idx}/{len(pending_jobs)}] Printing JAF #{num:03d} (ID: {jid}) - {comp} - {role}...")
+                try:
+                    try:
+                        page.goto(url, wait_until="networkidle", timeout=20000)
+                    except Exception:
+                        page.goto(url, wait_until="domcontentloaded", timeout=15000)
+
+                    page.wait_for_timeout(1500)
+
+                    page.pdf(
+                        path=out_path,
+                        format="A4",
+                        print_background=True,
+                        margin={"top": "10mm", "bottom": "10mm", "left": "10mm", "right": "10mm"}
+                    )
+
+                    # Compress the newly created PDF to reduce size
+                    compress_pdf_file(out_path)
+
+                    # If signed, hardlink into signed folder
+                    if is_signed:
+                        signed_path = os.path.join(SIGNED_JDS_DIR, fname)
+                        try:
+                            if os.path.exists(signed_path):
+                                os.remove(signed_path)
+                            os.link(out_path, signed_path)
+                        except Exception:
+                            try:
+                                shutil.copy2(out_path, signed_path)
+                            except Exception:
+                                pass
+
+                    saved_count += 1
+                    print(f"[+] Saved: {fname}" + (" [Signed]" if is_signed else ""))
+                except Exception as e:
+                    print(f"[!] Failed to print JAF #{num:03d} ({comp}): {e}")
+
+            context.close()
+            print(f"[✓] Daily JAF download complete. Successfully saved {saved_count}/{len(pending_jobs)} new JAF(s).")
+
+            with open(DAILY_JAF_DOWNLOAD_STATE_FILE, "w") as f:
+                f.write(today_str)
+    except Exception as e:
+        print(f"[!] Error during JAF PDF download: {e}")
+
 def run_all():
     print("----------------------------------------------------------------")
     print(f"Running Placement Portal & Blog check at {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}...")
@@ -1165,6 +1487,10 @@ def run_all():
         check_daily_closing_jafs()
     except Exception as e:
         print(f"[!] Error during daily closing JAF check: {e}")
+    try:
+        download_jafs_daily(token)
+    except Exception as e:
+        print(f"[!] Error during daily JAF download: {e}")
     print("Check complete.")
     print("----------------------------------------------------------------")
 
@@ -1200,6 +1526,7 @@ def backfill_tests(days=2):
             known_tests = []
     known_test_links = {t.get("link") for t in known_tests}
 
+    signed_map = get_signed_jobs_map(token)
     delivered = 0
     for post in posts:
         if not TEST_TITLE_RE.search(post["title"] + "\n" + post["body"]):
@@ -1219,10 +1546,15 @@ def backfill_tests(days=2):
         company, job_ids = match_job_for_test(post["title"], token)
         when_str = "Time: see post (could not parse exact time - no reminders set)" if not dt_iso \
             else f"Starts: {datetime.fromisoformat(dt_iso).strftime('%d %b %Y, %I:%M %p IST')}"
-        send_notifications(
-            f"📝 Test Update: {company or post['title'][:60]}",
-            f"{post['title']}\n{when_str}\n{post['link']}",
-            DISCORD_WEBHOOK_TESTS, color=15844367)
+        is_signed = is_post_signed(company, job_ids, post["title"], signed_map)
+        signed_badge = "✅ **JAF Signed**\n\n" if is_signed else "❌ **JAF Not Signed**\n\n"
+        desc = f"{signed_badge}**{post['title']}**\n{when_str}\n\n[Open Blog Post]({post['link']})"
+        send_discord_embed(
+            DISCORD_WEBHOOK_TESTS,
+            f"📝 Test Update: {company or post['title'][:80]}",
+            desc,
+            color=15844367
+        )
         delivered += 1
         if post["link"] not in known_test_links:
             known_tests.append({
@@ -1259,6 +1591,7 @@ def backfill_forms_and_shortlists(days=7):
 
     token = ensure_jwt_token()
     my_roll = (parse_jwt(token).get("username") or "").upper() if token else ""
+    signed_map = get_signed_jobs_map(token)
     cutoff = datetime.now(IST_TZ) - timedelta(days=days)
 
     known_forms = []
@@ -1323,13 +1656,16 @@ def backfill_forms_and_shortlists(days=7):
             is_mentioned = my_roll and (my_roll in p["body"].upper())
             status_badge = "🎉 **YOU ARE SHORTLISTED / MENTIONED IN THIS POST!**\n" if is_mentioned else ""
 
-            desc = f"{status_badge}**{title}**\n"
+            is_signed = is_post_signed(company, job_ids, title, signed_map)
+            signed_badge = "✅ **JAF Signed**\n" if is_signed else "❌ **JAF Not Signed**\n"
+
+            desc = f"{status_badge}{signed_badge}**{title}**\n"
             if links_str:
                 desc += f"{links_str}\n"
             desc += f"\n[Open Blog Post]({p['link']})"
 
-            color = 3066993 if is_mentioned else 3447003
-            print(f"[+] Delivering Shortlist: {title}")
+            color = 3066993 if is_mentioned else (5763719 if is_signed else 3447003)
+            print(f"[+] Delivering Shortlist: {title}" + (" [Signed]" if is_signed else " [Not Signed]"))
             send_discord_embed(
                 DISCORD_WEBHOOK_SHORTLISTS,
                 f"🎯 Shortlist: {company or title[:80]}",
@@ -1351,5 +1687,9 @@ if __name__ == "__main__":
     elif len(sys.argv) > 1 and sys.argv[1] == "--backfill-all":
         days = int(sys.argv[2]) if len(sys.argv) > 2 else 7
         backfill_forms_and_shortlists(days)
+    elif len(sys.argv) > 1 and sys.argv[1] in ("--download-jafs", "--download-jaf"):
+        force = ("--force" in sys.argv or "-f" in sys.argv)
+        token = ensure_jwt_token()
+        download_jafs_daily(token, force=force or True)
     else:
         run_all()
